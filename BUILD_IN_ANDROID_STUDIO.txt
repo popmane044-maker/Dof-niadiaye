@@ -1,0 +1,5 @@
+Ouvre le dossier DofNidiaye dans Android Studio.
+Puis : File > Sync Project with Gradle Files.
+Ensuite : Run > Run 'app'.
+
+Si Android Studio demande de mettre à jour Gradle/AGP, accepte la mise à niveau proposée par Android Studio.
