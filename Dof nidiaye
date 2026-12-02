@@ -1,0 +1,680 @@
+package com.dofnidiaye
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Bundle
+import android.speech.tts.TextToSpeech
+import androidx.activity.ComponentActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import com.dofnidiaye.databinding.ActivityMainBinding
+import java.util.Locale
+
+class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
+
+    private lateinit var binding: ActivityMainBinding
+    private lateinit var tts: TextToSpeech
+
+    companion object {
+        private const val AUDIO_REQUEST = 10
+        private const val NOTIFICATION_REQUEST = 11
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        binding = ActivityMainBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+
+        // Initialisation de la voix
+        tts = TextToSpeech(this, this)
+
+        // Permission microphone
+        if (
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.RECORD_AUDIO),
+                AUDIO_REQUEST
+            )
+        }
+
+        // Permission notifications Android 13+
+        if (
+            android.os.Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                NOTIFICATION_REQUEST
+            )
+        }
+
+        // Bouton microphone
+        binding.micButton.setOnClickListener {
+            startVoiceService()
+        }
+
+        // Activation / désactivation de Dof Nidiaye
+        binding.wakeSwitch.setOnCheckedChangeListener { _, active ->
+
+            if (active) {
+                startVoiceService()
+                binding.status.text =
+                    "Écoute active — dis « Dof Nidiaye »"
+
+            } else {
+                stopVoiceService()
+                binding.status.text =
+                    "Écoute désactivée"
+            }
+        }
+    }
+
+    private fun startVoiceService() {
+
+        val intent = Intent(this, VoiceService::class.java)
+
+        ContextCompat.startForegroundService(
+            this,
+            intent
+        )
+
+        binding.status.text =
+            "J'écoute… dis « Dof Nidiaye »"
+    }
+
+    private fun stopVoiceService() {
+
+        val intent = Intent(
+            this,
+            VoiceService::class.java
+        )
+
+        stopService(intent)
+    }
+
+    override fun onInit(status: Int) {
+
+        if (status == TextToSpeech.SUCCESS) {
+
+            // Langue française
+            tts.language = Locale.FRENCH
+
+            // Vitesse de parole
+            tts.setSpeechRate(0.95f)
+        }
+    }
+
+    override fun onDestroy() {
+
+        if (::tts.isInitialized) {
+
+            tts.stop()
+            tts.shutdown()
+        }
+
+        stopVoiceService()
+
+        super.onDestroy()
+    }
+}package com.dofnidiaye
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Intent
+import android.os.IBinder
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import androidx.core.app.NotificationCompat
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+class VoiceService : Service() {
+
+    private lateinit var recognizer: SpeechRecognizer
+    private lateinit var tts: TextToSpeech
+
+    private var listening = false
+
+    companion object {
+
+        private const val CHANNEL_ID = "dof_voice"
+        private const val NOTIFICATION_ID = 1001
+    }
+
+    override fun onCreate() {
+
+        super.onCreate()
+
+        createNotificationChannel()
+
+        startForeground(
+            NOTIFICATION_ID,
+            createNotification()
+        )
+
+        // Initialisation de la voix
+        tts = TextToSpeech(this) { status ->
+
+            if (status == TextToSpeech.SUCCESS) {
+
+                tts.language = Locale.FRENCH
+                tts.setSpeechRate(0.95f)
+            }
+        }
+
+        // Vérification reconnaissance vocale
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+
+            speak(
+                "La reconnaissance vocale n'est pas disponible sur cet appareil."
+            )
+
+            stopSelf()
+            return
+        }
+
+        recognizer =
+            SpeechRecognizer.createSpeechRecognizer(this)
+
+        recognizer.setRecognitionListener(
+            object : RecognitionListener {
+
+                override fun onReadyForSpeech(
+                    params: android.os.Bundle?
+                ) {
+                }
+
+                override fun onBeginningOfSpeech() {
+                }
+
+                override fun onRmsChanged(
+                    rmsdB: Float
+                ) {
+                }
+
+                override fun onBufferReceived(
+                    buffer: ByteArray?
+                ) {
+                }
+
+                override fun onEndOfSpeech() {
+
+                    restartListening()
+                }
+
+                override fun onError(
+                    error: Int
+                ) {
+
+                    restartListening()
+                }
+
+                override fun onResults(
+                    results: android.os.Bundle?
+                ) {
+
+                    val voices =
+                        results?.getStringArrayList(
+                            SpeechRecognizer.RESULTS_RECOGNITION
+                        )
+
+                    val text =
+                        voices
+                            ?.firstOrNull()
+                            ?.lowercase(Locale.FRENCH)
+                            ?: ""
+
+                    processCommand(text)
+
+                    restartListening()
+                }
+
+                override fun onPartialResults(
+                    partialResults: android.os.Bundle?
+                ) {
+                }
+
+                override fun onEvent(
+                    eventType: Int,
+                    params: android.os.Bundle?
+                ) {
+                }
+            }
+        )
+
+        startListening()
+    }
+
+    private fun startListening() {
+
+        if (listening) return
+
+        val intent =
+            Intent(
+                RecognizerIntent.ACTION_RECOGNIZE_SPEECH
+            )
+
+        intent.putExtra(
+            RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+            RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+        )
+
+        intent.putExtra(
+            RecognizerIntent.EXTRA_LANGUAGE,
+            "fr-FR"
+        )
+
+        intent.putExtra(
+            RecognizerIntent.EXTRA_PARTIAL_RESULTS,
+            true
+        )
+
+        intent.putExtra(
+            RecognizerIntent.EXTRA_MAX_RESULTS,
+            3
+        )
+
+        listening = true
+
+        recognizer.startListening(intent)
+    }
+
+    private fun restartListening() {
+
+        listening = false
+
+        android.os.Handler(mainLooper)
+            .postDelayed({
+
+                if (!isFinishingService()) {
+                    startListening()
+                }
+
+            }, 500)
+    }
+
+    private fun isFinishingService(): Boolean {
+
+        return false
+    }
+
+    private fun processCommand(text: String) {
+
+        if (text.isBlank()) return
+
+        // Recherche du mot d'activation
+        val activated =
+            text.contains("dof nidiaye") ||
+            text.contains("dof nidaye")
+
+        if (!activated) return
+
+        // Suppression du nom de l'assistant
+        val command =
+            text
+                .replace("dof nidiaye", "")
+                .replace("dof nidaye", "")
+                .trim()
+
+        // L'utilisateur dit seulement :
+        // "Dof Nidiaye"
+        if (command.isEmpty()) {
+
+            speak(
+                "Oui, je t'écoute."
+            )
+
+            return
+        }
+
+        when {
+
+            command.contains("bonjour") ||
+            command.contains("salut") -> {
+
+                speak(
+                    "Bonjour. Je suis Dof Nidiaye. Comment puis-je t'aider ?"
+                )
+            }
+
+            command.contains("qui es tu") ||
+            command.contains("qui es-tu") -> {
+
+                speak(
+                    "Je suis Dof Nidiaye, ton assistant personnel."
+                )
+            }
+
+            command.contains("heure") -> {
+
+                val heure =
+                    SimpleDateFormat(
+                        "HH:mm",
+                        Locale.FRENCH
+                    ).format(Date())
+
+                speak(
+                    "Il est $heure."
+                )
+            }
+
+            command.contains("date") -> {
+
+                val date =
+                    SimpleDateFormat(
+                        "EEEE d MMMM yyyy",
+                        Locale.FRENCH
+                    ).format(Date())
+
+                speak(
+                    "Nous sommes le $date."
+                )
+            }
+
+            command.contains("arrête") ||
+            command.contains("stop") -> {
+
+                speak(
+                    "D'accord. J'arrête l'écoute."
+                )
+
+                stopSelf()
+            }
+
+            else -> {
+
+                speak(
+                    "J'ai compris : $command. Cette commande sera ajoutée à mes fonctions."
+                )
+            }
+        }
+    }
+
+    private fun speak(text: String) {
+
+        if (::tts.isInitialized) {
+
+            tts.speak(
+                text,
+                TextToSpeech.QUEUE_FLUSH,
+                null,
+                "dof_reply"
+            )
+        }
+    }
+
+    private fun createNotificationChannel() {
+
+        val manager =
+            getSystemService(
+                NotificationManager::class.java
+            )
+
+        val channel =
+            NotificationChannel(
+                CHANNEL_ID,
+                "Dof Nidiaye",
+                NotificationManager.IMPORTANCE_LOW
+            )
+
+        manager.createNotificationChannel(channel)
+    }
+
+    private fun createNotification(): Notification {
+
+        return NotificationCompat.Builder(
+            this,
+            CHANNEL_ID
+        )
+            .setContentTitle("Dof Nidiaye")
+            .setContentText(
+                "Assistant vocal actif"
+            )
+            .setSmallIcon(
+                android.R.drawable.ic_btn_speak_now
+            )
+            .setOngoing(true)
+            .build()
+    }
+
+    override fun onDestroy() {
+
+        listening = false
+
+        if (::recognizer.isInitialized) {
+            recognizer.destroy()
+        }
+
+        if (::tts.isInitialized) {
+            tts.stop()
+            tts.shutdown()
+        }
+
+        super.onDestroy()
+    }
+
+    override fun onBind(
+        intent: Intent?
+    ): IBinder? {
+
+        return null
+    }
+}<?xml version="1.0" encoding="utf-8"?>
+
+<androidx.constraintlayout.widget.ConstraintLayout
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+
+    android:background="@color/black">
+
+    <TextView
+        android:id="@+id/title"
+
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+
+        android:layout_marginTop="36dp"
+
+        android:text="DOF NIDIAYE"
+
+        android:textColor="@color/cyan"
+
+        android:textSize="28sp"
+
+        android:textStyle="bold"
+
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent"/>
+
+
+    <TextView
+        android:id="@+id/status"
+
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+
+        android:layout_marginTop="8dp"
+
+        android:text="Prêt"
+
+        android:textColor="@color/muted"
+
+        android:textSize="15sp"
+
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/title"/>
+
+
+    <TextView
+        android:id="@+id/answer"
+
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+
+        android:layout_marginStart="28dp"
+        android:layout_marginTop="48dp"
+        android:layout_marginEnd="28dp"
+
+        android:gravity="center"
+
+        android:text="Bonjour, je suis Dof Nidiaye."
+
+        android:textColor="@color/white"
+
+        android:textSize="20sp"
+
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/status"/>
+
+
+    <com.google.android.material.switchmaterial.SwitchMaterial
+        android:id="@+id/wakeSwitch"
+
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+
+        android:layout_marginBottom="20dp"
+
+        android:text="Activation « Dof Nidiaye »"
+
+        android:textColor="@color/white"
+
+        app:layout_constraintBottom_toTopOf="@id/micButton"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"/>
+
+
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/micButton"
+
+        android:layout_width="180dp"
+        android:layout_height="180dp"
+
+        android:layout_marginBottom="40dp"
+
+        android:text="🎙️"
+
+        android:textSize="42sp"
+
+        app:cornerRadius="90dp"
+
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"/>
+
+</androidx.constraintlayout.widget.ConstraintLayout<?xml version="1.0" encoding="utf-8"?>
+
+<manifest
+    xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission
+        android:name="android.permission.RECORD_AUDIO"/>
+
+    <uses-permission
+        android:name="android.permission.POST_NOTIFICATIONS"/>
+
+    <uses-permission
+        android:name="android.permission.FOREGROUND_SERVICE"/>
+
+    <uses-permission
+        android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+
+
+    <application
+        android:allowBackup="true"
+        android:label="Dof Nidiaye"
+        android:theme="@style/Theme.DofNidiaye">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+
+            <intent-filter>
+
+                <action
+                    android:name="android.intent.action.MAIN"/>
+
+                <category
+                    android:name="android.intent.category.LAUNCHER"/>
+
+            </intent-filter>
+
+        </activity>
+
+
+        <service
+            android:name=".VoiceService"
+            android:exported="false"
+            android:foregroundServiceType="microphone"/>
+
+    </application>
+
+</manifest>>plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+android {
+
+    namespace = "com.dofnidiaye"
+
+    compileSdk = 35
+
+    defaultConfig {
+
+        applicationId = "com.dofnidiaye"
+
+        minSdk = 26
+
+        targetSdk = 35
+
+        versionCode = 1
+
+        versionName = "1.0"
+    }
+
+    buildFeatures {
+        viewBinding = true
+    }
+}
+
+dependencies {
+
+    implementation(
+        "androidx.core:core-ktx:1.15.0"
+    )
+
+    implementation(
+        "androidx.appcompat:appcompat:1.7.0"
+    )
+
+    implementation(
+        "com.google.android.material:material:1.12.0"
+    )
+
+    implementation(
+        "androidx.constraintlayout:constraintlayout:2.2.0"
+    )
+}
